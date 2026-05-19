@@ -16,7 +16,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 from tools.cached_distance_reader import read_distance_map_cached
 from tools.extensions import (
     construct_input_feature_cpp as cpp_features,
-    generate_lacam_solution_cpp,
+    generate_lacam_solution_from_positions_cpp,
 )
 from tools.utils import read_map
 
@@ -58,6 +58,7 @@ class MAPFOnlineDataset(IterableDataset):
         buffer_size: int = 0,
         buffer_workers: int = 2,
         buffer_timeout_sec: float = 1.0,
+        scen_dir: str = "benchmark",
     ):
         super().__init__()
         self.feature_dim = int(feature_dim)
@@ -96,17 +97,21 @@ class MAPFOnlineDataset(IterableDataset):
         if not self._pairs:
             raise ValueError("No valid (map, agent_num) pair configurations.")
 
+        # Load .scen files and drop pairs whose map has no scen files.
+        self._scen_data, self._scen_counts = self._load_scen_files(scen_dir)
+        self._pairs = [p for p in self._pairs if self._scen_counts.get(p.map_name, 0) > 0]
+        if not self._pairs:
+            raise ValueError(
+                f"No (map, agent_num) pairs have matching .scen files under '{scen_dir}'. "
+                "Check that benchmark/scen-even/ and benchmark/scen-random/ contain files "
+                "named {{map_name}}-even-N.scen / {{map_name}}-random-N.scen."
+            )
+
         weights = np.array([pair.weight for pair in self._pairs], dtype=np.float64)
         weights_sum = float(weights.sum())
         if weights_sum <= 0:
             raise ValueError("Pair weights sum to zero, cannot sample.")
         self._pair_probs = weights / weights_sum
-
-        # Pair-specific base offsets keep seed streams distinct across pairs.
-        self._pair_seed_bases = np.array(
-            [(idx + 1) * 1_000_003 for idx in range(len(self._pairs))],
-            dtype=np.int64,
-        )
 
     def __iter__(self):
         worker_id, num_workers = self._get_worker_context()
@@ -323,72 +328,80 @@ class MAPFOnlineDataset(IterableDataset):
             return 0
         return int(math.floor(value + 0.5))
 
+    def _load_scen_files(self, scen_dir: str):
+        """Load all .scen files from scen_dir/scen-even/ and scen_dir/scen-random/.
+
+        Returns:
+            scen_data:   {map_name -> list of np.ndarray shape (num_entries, 4)}
+                         each row is [start_row, start_col, goal_row, goal_col]
+            scen_counts: {map_name -> number of scen files loaded}
+        """
+        scen_data: Dict[str, List[np.ndarray]] = {}
+        scen_counts: Dict[str, int] = {}
+        map_names = {pair.map_name for pair in self._pairs}
+
+        for scen_type in ("even", "random"):
+            pattern = os.path.join(scen_dir, f"scen-{scen_type}", "*.scen")
+            for scen_file in sorted(glob.glob(pattern)):
+                basename = os.path.splitext(os.path.basename(scen_file))[0]
+                sep = f"-{scen_type}-"
+                idx = basename.rfind(sep)
+                if idx == -1:
+                    continue
+                map_name = basename[:idx]
+                if map_name not in map_names:
+                    continue
+                arr = self._parse_scen_file(scen_file)
+                if arr is None or len(arr) == 0:
+                    continue
+                scen_data.setdefault(map_name, []).append(arr)
+
+        for map_name, entries in scen_data.items():
+            scen_counts[map_name] = len(entries)
+
+        return scen_data, scen_counts
+
     @staticmethod
-    def _normalize_seed(raw_seed: int) -> int:
-        seed = int(raw_seed) % INT32_MAX
-        if seed == 0:
-            seed = 1
-        return seed
+    def _parse_scen_file(scen_file: str) -> Optional[np.ndarray]:
+        """Parse a .scen file into shape (N, 4): [start_row, start_col, goal_row, goal_col].
 
-    @classmethod
-    def _make_worker_sharded_seed(
-        cls,
-        *,
-        base_seed: int,
-        pair_seed_base: int,
-        pair_counter: int,
-        worker_id: int,
-        num_workers: int,
-    ) -> int:
-        # Interleave counters by worker id so workers never request same seed for
-        # a given pair stream.
-        raw = (
-            int(base_seed)
-            + int(pair_seed_base)
-            + int(pair_counter) * int(num_workers)
-            + int(worker_id)
-            + 1
-        )
-        return cls._normalize_seed(raw)
+        .scen column order: bucket map_file cols rows start_col start_row goal_col goal_row dist
+        """
+        rows = []
+        try:
+            with open(scen_file) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("version"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) < 8:
+                        continue
+                    # x = col (parts[4]/[6]), y = row (parts[5]/[7])
+                    rows.append((
+                        int(parts[5]),  # start_row
+                        int(parts[4]),  # start_col
+                        int(parts[7]),  # goal_row
+                        int(parts[6]),  # goal_col
+                    ))
+        except (OSError, ValueError):
+            return None
+        return np.array(rows, dtype=np.int64) if rows else None
 
-    def _call_generator(self, map_file: str, agent_num: int, scenario_seed: int):
-        # Prefer keyword call for readability; fall back to positional signatures.
-        call_variants = (
-            lambda: generate_lacam_solution_cpp(
+    def _call_generator_from_positions(
+        self, map_file: str, starts: np.ndarray, goals: np.ndarray
+    ):
+        """Call LACAM with explicit start/goal positions read from a .scen file."""
+        try:
+            return generate_lacam_solution_from_positions_cpp(
                 map_file=map_file,
-                agent_num=int(agent_num),
-                seed=int(scenario_seed),
+                starts=starts,
+                goals=goals,
                 time_limit_sec=int(self.time_limit_sec),
                 verbose=int(self.verbose),
-            ),
-            lambda: generate_lacam_solution_cpp(
-                map_file,
-                int(agent_num),
-                int(scenario_seed),
-                int(self.time_limit_sec),
-                int(self.verbose),
-            ),
-            lambda: generate_lacam_solution_cpp(
-                map_file, int(agent_num), int(scenario_seed), int(self.time_limit_sec)
-            ),
-            lambda: generate_lacam_solution_cpp(
-                map_file, int(agent_num), int(scenario_seed)
-            ),
-        )
-
-        last_type_error = None
-        for call in call_variants:
-            try:
-                return call()
-            except TypeError as exc:
-                last_type_error = exc
-                continue
-            except RuntimeError:
-                return None
-
-        if last_type_error is not None:
-            raise last_type_error
-        return None
+            )
+        except (RuntimeError, ValueError):
+            return None
 
     def _prepare_attempts(
         self,
@@ -398,22 +411,19 @@ class MAPFOnlineDataset(IterableDataset):
         worker_id: int,
         num_workers: int,
     ) -> List[Tuple[_PairConfig, int]]:
+        """Return a list of (pair, scen_idx) to try; scen_idx cycles through scen files."""
         attempts: List[Tuple[_PairConfig, int]] = []
-        for _ in range(self.retry_limit):
+        for i in range(self.retry_limit):
             pair_idx = int(rng.choice(len(self._pairs), p=self._pair_probs))
             pair = self._pairs[pair_idx]
-
+            scen_count = self._scen_counts.get(pair.map_name, 0)
+            if scen_count == 0:
+                continue
             local_counter = int(pair_counters[pair_idx])
             pair_counters[pair_idx] += 1
-
-            scenario_seed = self._make_worker_sharded_seed(
-                base_seed=self.seed,
-                pair_seed_base=int(self._pair_seed_bases[pair_idx]),
-                pair_counter=local_counter,
-                worker_id=worker_id,
-                num_workers=num_workers,
-            )
-            attempts.append((pair, scenario_seed))
+            # Interleave by worker_id so workers don't all pick the same scen file.
+            scen_idx = (local_counter * num_workers + worker_id + i) % scen_count
+            attempts.append((pair, scen_idx))
         return attempts
 
     def _prepare_attempts_threadsafe(
@@ -426,41 +436,40 @@ class MAPFOnlineDataset(IterableDataset):
         lock: threading.Lock,
     ) -> List[Tuple[_PairConfig, int]]:
         attempts: List[Tuple[_PairConfig, int]] = []
-        for _ in range(self.retry_limit):
+        for i in range(self.retry_limit):
             with lock:
                 pair_idx = int(rng.choice(len(self._pairs), p=self._pair_probs))
                 pair = self._pairs[pair_idx]
+                scen_count = self._scen_counts.get(pair.map_name, 0)
+                if scen_count == 0:
+                    continue
                 local_counter = int(pair_counters[pair_idx])
                 pair_counters[pair_idx] += 1
-
-            scenario_seed = self._make_worker_sharded_seed(
-                base_seed=self.seed,
-                pair_seed_base=int(self._pair_seed_bases[pair_idx]),
-                pair_counter=local_counter,
-                worker_id=worker_id,
-                num_workers=num_workers,
-            )
-            attempts.append((pair, scenario_seed))
+            scen_idx = (local_counter * num_workers + worker_id + i) % scen_count
+            attempts.append((pair, scen_idx))
         return attempts
 
     def _generate_scenario_from_attempts(
         self,
         attempts: Sequence[Tuple[_PairConfig, int]],
     ):
-        for pair, scenario_seed in attempts:
-            raw = self._call_generator(
-                map_file=pair.map_file,
-                agent_num=pair.agent_num,
-                scenario_seed=scenario_seed,
-            )
+        for pair, scen_idx in attempts:
+            scen_entries = self._scen_data.get(pair.map_name)
+            if scen_entries is None or scen_idx >= len(scen_entries):
+                continue
+            entry = scen_entries[scen_idx]
+            if len(entry) < pair.agent_num:
+                continue  # scen file has fewer entries than agents needed
+            starts = entry[:pair.agent_num, :2]  # (start_row, start_col)
+            goals  = entry[:pair.agent_num, 2:]  # (goal_row,  goal_col)
+            raw = self._call_generator_from_positions(pair.map_file, starts, goals)
             parsed = self._parse_solution_output(raw)
             if parsed is None:
                 continue
-
-            positions, actions, goals = parsed
+            positions, actions, goals_arr = parsed
             if positions.shape[0] == 0 or positions.shape[1] == 0:
                 continue
-            return pair, scenario_seed, positions, actions, goals
+            return pair, scen_idx, positions, actions, goals_arr
         return None
 
     def _submit_prefetch_task(
@@ -696,86 +705,45 @@ def _scenario_producer_process(
     worker_idx: int,
     pairs: Sequence[_PairConfig],
     pair_probs: np.ndarray,
-    pair_seed_bases: np.ndarray,
+    scen_data: dict,
+    scen_counts: dict,
     base_seed: int,
     time_limit_sec: int,
     verbose: int,
     retry_limit: int,
     scenario_queue: mp.Queue,
     stop_event,
-    seed_counter,
-    seed_counter_lock,
 ):
-    """独立进程：只做 LACAM 求解，把 raw scenario 数据发回主进程。
-    Standalone process: runs LACAM only, sends raw scenario data back to main process."""
-    from tools.extensions import generate_lacam_solution_cpp as _gen_lacam
+    """Standalone process: calls LACAM with positions from .scen files, sends raw data back."""
+    from tools.extensions import generate_lacam_solution_from_positions_cpp as _gen_lacam
 
     rng = np.random.default_rng(base_seed + (worker_idx + 1) * 104_729)
-    map_cache: Dict[str, np.ndarray] = {}
-    distance_map_cache: Dict[str, object] = {}
+    pair_counters = np.zeros(len(pairs), dtype=np.int64)
 
-    def _normalize_seed(raw: int) -> int:
-        s = int(raw) % INT32_MAX
-        return s if s != 0 else 1
-
-    def _next_seed() -> int:
-        with seed_counter_lock:
-            counter = seed_counter.value
-            seed_counter.value += 1
-        return _normalize_seed(base_seed + (worker_idx + 1) * 10_000_019 + counter)
-
-    def _call_generator(map_file: str, agent_num: int, scenario_seed: int):
-        call_variants = (
-            lambda: _gen_lacam(
-                map_file=map_file, agent_num=int(agent_num),
-                seed=int(scenario_seed), time_limit_sec=int(time_limit_sec),
-                verbose=int(verbose),
-            ),
-            lambda: _gen_lacam(
-                map_file, int(agent_num), int(scenario_seed),
-                int(time_limit_sec), int(verbose),
-            ),
-            lambda: _gen_lacam(
-                map_file, int(agent_num), int(scenario_seed), int(time_limit_sec),
-            ),
-            lambda: _gen_lacam(map_file, int(agent_num), int(scenario_seed)),
-        )
-        last_type_error = None
-        for call in call_variants:
-            try:
-                return call()
-            except TypeError as exc:
-                last_type_error = exc
-                continue
-            except RuntimeError:
-                return None
-        if last_type_error is not None:
-            raise last_type_error
-        return None
+    def _call_generator(map_file, starts, goals):
+        try:
+            return _gen_lacam(
+                map_file=map_file, starts=starts, goals=goals,
+                time_limit_sec=int(time_limit_sec), verbose=int(verbose),
+            )
+        except (RuntimeError, ValueError):
+            return None
 
     def _parse_raw(raw):
-        """轻量解析，只提取 positions/actions/goals 的 numpy 数组。"""
         if raw is None:
             return None
         if isinstance(raw, dict):
-            success = raw.get("success", raw.get("ok", True))
-            if not success:
+            if not raw.get("success", raw.get("ok", True)):
                 return None
-            positions = None
-            for key in ("positions", "agent_positions", "agent_locations",
-                        "paths", "trajectory", "solution"):
-                if key in raw:
-                    positions = raw[key]
-                    break
-            actions = None
-            for key in ("actions", "agent_actions", "action"):
-                if key in raw:
-                    actions = raw[key]
-                    break
-            goals = raw.get("goals", None)
-            return positions, actions, goals
+            positions = next(
+                (raw[k] for k in ("positions", "agent_positions", "agent_locations",
+                                   "paths", "trajectory", "solution") if k in raw),
+                None,
+            )
+            actions = next((raw[k] for k in ("actions", "agent_actions", "action") if k in raw), None)
+            return positions, actions, raw.get("goals")
         if isinstance(raw, (tuple, list)):
-            if len(raw) == 0:
+            if not raw:
                 return None
             if len(raw) >= 3 and isinstance(raw[0], (bool, np.bool_)):
                 if not bool(raw[0]):
@@ -788,21 +756,33 @@ def _scenario_producer_process(
 
     try:
         while not stop_event.is_set():
-            for _ in range(retry_limit):
+            for attempt_i in range(retry_limit):
                 pair_idx = int(rng.choice(len(pairs), p=pair_probs))
                 pair = pairs[pair_idx]
-                scenario_seed = _next_seed()
-                raw = _call_generator(pair.map_file, pair.agent_num, scenario_seed)
+                sc = scen_counts.get(pair.map_name, 0)
+                if sc == 0:
+                    continue
+                local_counter = int(pair_counters[pair_idx])
+                pair_counters[pair_idx] += 1
+                scen_idx = (local_counter + attempt_i) % sc
+                entries = scen_data.get(pair.map_name)
+                if entries is None or scen_idx >= len(entries):
+                    continue
+                entry = entries[scen_idx]
+                if len(entry) < pair.agent_num:
+                    continue
+                starts = entry[:pair.agent_num, :2]
+                goals  = entry[:pair.agent_num, 2:]
+                raw = _call_generator(pair.map_file, starts, goals)
                 parsed = _parse_raw(raw)
                 if parsed is None:
                     continue
                 pos_raw, act_raw, goal_raw = parsed
                 if pos_raw is None:
                     continue
-                # 发送轻量数据：pair index + seed + raw numpy 数组
                 try:
                     scenario_queue.put(
-                        (pair_idx, scenario_seed, pos_raw, act_raw, goal_raw),
+                        (pair_idx, scen_idx, pos_raw, act_raw, goal_raw),
                         timeout=0.2,
                     )
                 except Exception:
@@ -868,12 +848,14 @@ class MAPFOnlineBufferLoader:
             buffer_timeout_sec=buffer_timeout_sec,
         )
 
+        # Snapshot scen data for passing to worker processes (picklable dicts of numpy arrays).
+        self._scen_data = dict(self._dataset._scen_data)
+        self._scen_counts = dict(self._dataset._scen_counts)
+
         # 进程间共享的 scenario queue（LACAM 结果）和 step queue（最终样本）
         self._scenario_queue: mp.Queue = mp.Queue(maxsize=self.buffer_workers * 4)
         self._step_queue: "queue.Queue[dict]" = queue.Queue(maxsize=self.buffer_size)
         self._stop_event = mp.Event()
-        self._seed_counter = mp.Value("i", 0)
-        self._seed_counter_lock = mp.Lock()
         self._processes: List[mp.Process] = []
         self._num_builder_threads = 4
         self._builder_threads: List[threading.Thread] = []
@@ -895,7 +877,6 @@ class MAPFOnlineBufferLoader:
 
             pairs = list(self._dataset._pairs)
             pair_probs = self._dataset._pair_probs.copy()
-            pair_seed_bases = self._dataset._pair_seed_bases.copy()
 
             for worker_idx in range(self.buffer_workers):
                 p = mp.Process(
@@ -904,15 +885,14 @@ class MAPFOnlineBufferLoader:
                         worker_idx,
                         pairs,
                         pair_probs,
-                        pair_seed_bases,
+                        self._scen_data,
+                        self._scen_counts,
                         self._dataset.seed,
                         self._dataset.time_limit_sec,
                         self._dataset.verbose,
                         self._dataset.retry_limit,
                         self._scenario_queue,
                         self._stop_event,
-                        self._seed_counter,
-                        self._seed_counter_lock,
                     ),
                     daemon=True,
                 )

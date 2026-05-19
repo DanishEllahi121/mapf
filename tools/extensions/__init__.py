@@ -6,7 +6,7 @@ C++扩展模块
 
 from .construct_features_native import construct_input_feature as construct_input_feature_cpp
 try:
-    from .lacam_online_native import generate_lacam_solution_cpp
+    from .lacam_online_native import generate_lacam_solution_cpp, generate_lacam_solution_from_positions_cpp
 except ImportError as _lacam_import_error:
     def generate_lacam_solution_cpp(*args, **kwargs):
         raise ImportError(
@@ -14,4 +14,10 @@ except ImportError as _lacam_import_error:
             "or CMake target build-extension."
         ) from _lacam_import_error
 
-__all__ = ["construct_input_feature_cpp", "generate_lacam_solution_cpp"]
+    def generate_lacam_solution_from_positions_cpp(*args, **kwargs):
+        raise ImportError(
+            "lacam_online_native is not available. Build extensions via tools/build.sh build "
+            "or CMake target build-extension."
+        ) from _lacam_import_error
+
+__all__ = ["construct_input_feature_cpp", "generate_lacam_solution_cpp", "generate_lacam_solution_from_positions_cpp"]

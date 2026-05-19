@@ -19,7 +19,9 @@ import math
 import multiprocessing as mp
 import os
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -32,10 +34,20 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from tools.extensions import generate_lacam_solution_cpp
+from tools.extensions import generate_lacam_solution_from_positions_cpp
 
 
 INT32_MAX = 2_147_483_647
+
+# Default path to the EECBS binary built from data_generation_EECBS/EECBS/
+_DEFAULT_EECBS_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data_generation_EECBS", "EECBS", "eecbs",
+)
+
+# Fixed agent counts per solver class
+_CBS_AGENT_COUNTS   = [4, 8, 16]           # maps <= 32x32
+_EECBS_AGENT_COUNTS = [4, 8, 16, 32, 64, 128]  # maps > 32x32 and <= 64x64
 
 
 @dataclass
@@ -94,17 +106,19 @@ def offline_num_paths_weight(density: int, agent_num: int) -> int:
 
 
 def build_pair_configs(
-    map_files: Sequence[str], agent_counts: Sequence[int]
+    map_files: Sequence[str],
+    per_map_agents: Dict[str, List[int]],
 ) -> List[PairConfig]:
-    """构建 (地图, agent数量) 配置对列表"""
+    """构建 (地图, agent数量) 配置对列表，每个地图有独立的 agent 数量列表"""
     pairs: List[PairConfig] = []
     for map_file in map_files:
         map_name = os.path.splitext(os.path.basename(map_file))[0]
         density = extract_density_from_map_name(map_name)
-        for agent_num in agent_counts:
+        for agent_num in per_map_agents.get(map_name, []):
             weight = offline_num_paths_weight(density, agent_num)
-            if weight > 0:
-                pairs.append(
+            if weight == 0:
+                weight = 1  # fallback for counts not in the weight table
+            pairs.append(
                     PairConfig(
                         map_file=map_file,
                         map_name=map_name,
@@ -116,12 +130,68 @@ def build_pair_configs(
     return pairs
 
 
-def normalize_seed(raw_seed: int) -> int:
-    """标准化 seed 到有效范围"""
-    seed = int(raw_seed) % INT32_MAX
-    if seed == 0:
-        seed = 1
-    return seed
+def parse_scen_file(scen_file: str) -> Optional[np.ndarray]:
+    """Parse a .scen file into shape (N, 4): [start_row, start_col, goal_row, goal_col].
+
+    .scen column order: bucket map_file cols rows start_col start_row goal_col goal_row dist
+    """
+    rows = []
+    try:
+        with open(scen_file) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("version"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 8:
+                    continue
+                # x = col (parts[4]/[6]), y = row (parts[5]/[7])
+                rows.append((
+                    int(parts[5]),  # start_row
+                    int(parts[4]),  # start_col
+                    int(parts[7]),  # goal_row
+                    int(parts[6]),  # goal_col
+                ))
+    except (OSError, ValueError):
+        return None
+    return np.array(rows, dtype=np.int64) if rows else None
+
+
+def load_scen_files(
+    scen_dir: str, map_names: set
+) -> Tuple[Dict[str, List[np.ndarray]], Dict[str, int], Dict[str, List[str]]]:
+    """Load all .scen files from scen_dir/scen-even/ and scen_dir/scen-random/.
+
+    Returns:
+        scen_data:       {map_name -> list of np.ndarray shape (num_entries, 4)}
+        scen_counts:     {map_name -> number of scen files loaded for that map}
+        scen_file_paths: {map_name -> list of .scen file paths (same order as scen_data)}
+    """
+    scen_data: Dict[str, List[np.ndarray]] = {}
+    scen_counts: Dict[str, int] = {}
+    scen_file_paths: Dict[str, List[str]] = {}
+
+    for scen_type in ("even", "random"):
+        pattern = os.path.join(scen_dir, f"scen-{scen_type}", "*.scen")
+        for scen_file in sorted(glob.glob(pattern)):
+            basename = os.path.splitext(os.path.basename(scen_file))[0]
+            sep = f"-{scen_type}-"
+            idx = basename.rfind(sep)
+            if idx == -1:
+                continue
+            map_name = basename[:idx]
+            if map_name not in map_names:
+                continue
+            arr = parse_scen_file(scen_file)
+            if arr is None or len(arr) == 0:
+                continue
+            scen_data.setdefault(map_name, []).append(arr)
+            scen_file_paths.setdefault(map_name, []).append(scen_file)
+
+    for map_name, entries in scen_data.items():
+        scen_counts[map_name] = len(entries)
+
+    return scen_data, scen_counts, scen_file_paths
 
 
 def derive_actions_from_positions(positions: np.ndarray) -> np.ndarray:
@@ -249,20 +319,21 @@ def serialize_scenario(positions: np.ndarray, actions: np.ndarray) -> bytes:
 
 def generate_one_scenario(
     pair: PairConfig,
-    scenario_seed: int,
+    starts: np.ndarray,
+    goals: np.ndarray,
     time_limit_sec: int,
     verbose: int,
 ) -> Optional[ScenarioData]:
-    """生成单个 scenario"""
+    """生成单个 scenario，使用 .scen 文件中的显式起点/终点"""
     try:
-        raw = generate_lacam_solution_cpp(
+        raw = generate_lacam_solution_from_positions_cpp(
             map_file=pair.map_file,
-            agent_num=int(pair.agent_num),
-            seed=int(scenario_seed),
+            starts=starts,
+            goals=goals,
             time_limit_sec=int(time_limit_sec),
             verbose=int(verbose),
         )
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return None
     except Exception:
         return None
@@ -271,18 +342,163 @@ def generate_one_scenario(
     if parsed is None:
         return None
 
-    positions, actions, goals = parsed
+    positions, actions, _goals = parsed
     if positions.shape[0] == 0 or positions.shape[1] == 0:
         return None
 
     data = serialize_scenario(positions, actions)
-    file_name = f"{pair.map_name}-{pair.agent_num}-{scenario_seed}"
+    file_name = f"{pair.map_name}-{pair.agent_num}"
 
     return ScenarioData(
         steps=int(positions.shape[0]),
         agent_num=int(pair.agent_num),
         data=data,
         file_name=file_name,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Solver routing helpers
+# ---------------------------------------------------------------------------
+
+def get_map_dimensions(map_file: str) -> Tuple[int, int]:
+    """Read (rows, cols) from a .map file header."""
+    rows = cols = 0
+    try:
+        with open(map_file) as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("height "):
+                    rows = int(line.split()[1])
+                elif line.startswith("width "):
+                    cols = int(line.split()[1])
+                elif line == "map":
+                    break
+    except (OSError, ValueError):
+        pass
+    return rows, cols
+
+
+def classify_solver_class(rows: int, cols: int) -> str:
+    """Classify a map into solver class based on dimensions only.
+
+    CBS    — both dimensions <= 32  (agent counts: 4, 8, 16)
+    EECBS  — both dimensions <= 64 and at least one > 32  (agent counts: 4, 8, 16, 32, 64, 128)
+    LaCAM3 — at least one dimension > 64  (agent counts from .scen file)
+    """
+    if rows <= 32 and cols <= 32:
+        return "cbs"
+    if rows <= 64 and cols <= 64:
+        return "eecbs"
+    return "lacam"
+
+
+def select_solver(map_rows: int, map_cols: int, agent_num: int) -> str:
+    """Choose the solver based on map dimensions and agent count.
+
+    Routing policy:
+      CBS    — both dimensions <= 32  AND  agent_num <= 16
+      EECBS  — both dimensions <= 64 AND  agent_num <= 128
+      LaCAM3 — everything else
+    """
+    if map_rows <= 32 and map_cols <= 32 and agent_num <= 16:
+        return "cbs"
+    if map_rows <= 64 and map_cols <= 64 and agent_num <= 128:
+        return "eecbs"
+    return "lacam"
+
+
+def _parse_eecbs_paths(paths_file: str) -> Optional[np.ndarray]:
+    """Parse an EECBS --outputPaths file into shape (steps, agents, 2) [row, col].
+
+    Line format: Agent N: (row,col)->(row,col)->...->\n
+    """
+    agent_paths: Dict[int, list] = {}
+    try:
+        with open(paths_file) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("Agent "):
+                    continue
+                colon = line.index(":")
+                agent_id = int(line[6:colon].strip())
+                rest = line[colon + 1:].strip()
+                steps = []
+                for token in rest.split("->"):
+                    token = token.strip().strip("()")
+                    if not token:
+                        continue
+                    r, c = token.split(",")
+                    steps.append((int(r), int(c)))
+                if steps:
+                    agent_paths[agent_id] = steps
+    except (OSError, ValueError, IndexError):
+        return None
+
+    if not agent_paths:
+        return None
+    n_agents = len(agent_paths)
+    if set(agent_paths.keys()) != set(range(n_agents)):
+        return None
+
+    max_steps = max(len(p) for p in agent_paths.values())
+    positions = np.zeros((max_steps, n_agents, 2), dtype=np.int64)
+    for aid in range(n_agents):
+        path = agent_paths[aid]
+        for t, (r, c) in enumerate(path):
+            positions[t, aid] = [r, c]
+        if len(path) < max_steps:
+            positions[len(path):, aid] = positions[len(path) - 1, aid]
+    return positions
+
+
+def run_eecbs_task(
+    map_file: str,
+    scen_file: str,
+    agent_num: int,
+    time_limit: int,
+    solver_mode: str,
+    eecbs_bin: str,
+) -> Optional[ScenarioData]:
+    """Run EECBS or CBS as a subprocess and return ScenarioData, or None on failure."""
+    suboptimality = "1.0" if solver_mode == "cbs" else "1.2"
+    high_level_solver = "A*" if solver_mode == "cbs" else "EES"
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths_file = os.path.join(tmpdir, "paths.txt")
+            cmd = [
+                eecbs_bin,
+                "-m", os.path.abspath(map_file),
+                "-a", os.path.abspath(scen_file),
+                "-k", str(agent_num),
+                "-t", str(time_limit),
+                "-o", "/dev/null",
+                f"--outputPaths={paths_file}",
+                "--suboptimality", suboptimality,
+                "--highLevelSolver", high_level_solver,
+                "--screen", "0",
+            ]
+            # CBS (A*) requires the exact low-level solver and no WDG heuristic
+            if solver_mode == "cbs":
+                cmd += ["--lowLevelSolver", "false", "--heuristics", "Zero"]
+            subprocess.run(cmd, capture_output=True, timeout=time_limit + 30)
+            if not os.path.exists(paths_file):
+                return None
+            positions = _parse_eecbs_paths(paths_file)
+    except Exception:
+        return None
+
+    if positions is None:
+        return None
+
+    actions = derive_actions_from_positions(positions)
+    data = serialize_scenario(positions.astype(np.uint8), actions)
+    map_name = os.path.splitext(os.path.basename(map_file))[0]
+    return ScenarioData(
+        steps=int(positions.shape[0]),
+        agent_num=agent_num,
+        data=data,
+        file_name=f"{map_name}-{agent_num}",
     )
 
 
@@ -297,18 +513,60 @@ def worker_process(
     num_scenarios: int,
     result_queue: mp.Queue,
     progress_queue: mp.Queue,
+    scen_data: Dict[str, List[np.ndarray]],
+    scen_counts: Dict[str, int],
+    scen_file_paths: Dict[str, List[str]],
+    map_dims: Dict[str, Tuple[int, int]],
+    eecbs_bin: str,
+    eecbs_time_limit: int,
 ):
-    """Worker 进程：生成 scenario 并发送到队列"""
+    """Worker 进程：根据地图大小自动选择 CBS/EECBS/LaCAM3 求解器"""
     rng = np.random.default_rng(base_seed + worker_id * 104_729)
+    # Per-pair scen file counters, offset by worker_id so workers don't repeat the same entries
+    pair_scen_counters: Dict[Tuple[str, int], int] = {}
 
     for _ in range(num_scenarios):
         success = False
         for _ in range(retry_limit):
             pair_idx = int(rng.choice(len(pairs), p=pair_probs))
             pair = pairs[pair_idx]
-            scenario_seed = normalize_seed(base_seed + rng.integers(0, INT32_MAX))
 
-            scenario = generate_one_scenario(pair, scenario_seed, time_limit_sec, verbose)
+            scen_path_list = scen_file_paths.get(pair.map_name)
+            if not scen_path_list:
+                continue
+
+            key = (pair.map_name, pair.agent_num)
+            count = pair_scen_counters.get(key, worker_id)
+            scen_file_idx = count % scen_counts[pair.map_name]
+            pair_scen_counters[key] = count + 1
+
+            # Route to the appropriate solver based on map size and agent count
+            rows, cols = map_dims.get(pair.map_name, (0, 0))
+            solver = select_solver(rows, cols, pair.agent_num)
+
+            if solver in ("cbs", "eecbs") and eecbs_bin:
+                scenario = run_eecbs_task(
+                    pair.map_file,
+                    scen_path_list[scen_file_idx],
+                    pair.agent_num,
+                    eecbs_time_limit,
+                    solver,
+                    eecbs_bin,
+                )
+            else:
+                entries_list = scen_data.get(pair.map_name)
+                if not entries_list:
+                    continue
+                entries = entries_list[scen_file_idx]  # shape (N, 4)
+                n = len(entries)
+                if n == 0:
+                    continue
+                # Take agent_num entries, cycling if the scen file has fewer
+                idx = np.arange(pair.agent_num) % n
+                selected = entries[idx]
+                starts = np.ascontiguousarray(selected[:, :2])  # [row, col]
+                goals  = np.ascontiguousarray(selected[:, 2:])  # [row, col]
+                scenario = generate_one_scenario(pair, starts, goals, time_limit_sec, verbose)
             if scenario is not None:
                 result_queue.put((pair.map_name, pair.agent_num, scenario))
                 progress_queue.put(1)
@@ -363,14 +621,26 @@ def main():
     parser.add_argument("--time_limit", type=int, default=5, help="LACAM 求解时间限制（秒）")
     parser.add_argument("--retry_limit", type=int, default=3, help="每个 scenario 的重试次数")
     parser.add_argument("--seed", type=int, default=1919180, help="随机种子")
-    parser.add_argument("--agent_counts", type=int, nargs="+",
-                        default=[16, 32, 64, 96, 128, 256, 512, 1024],
-                        help="Agent 数量列表")
     parser.add_argument("--map_pattern", default="data/map_files/maze-*/*.map",
                         help="地图文件匹配模式")
     parser.add_argument("--scenarios_per_file", type=int, default=1000,
                         help="每个 .mbin 文件包含的 scenario 数量")
+    parser.add_argument("--scen_dir", default="benchmark",
+                        help="包含 scen-even/ 和 scen-random/ 子目录的基准场景目录")
+    parser.add_argument("--eecbs_bin", default=None,
+                        help="EECBS/CBS 二进制路径（默认自动检测 data_generation_EECBS/EECBS/eecbs）")
+    parser.add_argument("--eecbs_time_limit", type=int, default=30,
+                        help="EECBS/CBS 求解时间限制（秒，默认 30）")
     args = parser.parse_args()
+
+    # 解析 EECBS 二进制路径
+    eecbs_bin = os.path.abspath(args.eecbs_bin or _DEFAULT_EECBS_BIN)
+    if not os.path.isfile(eecbs_bin) or not os.access(eecbs_bin, os.X_OK):
+        print(f"⚠  EECBS 二进制未找到: {eecbs_bin}")
+        print("   CBS/EECBS 任务将回退至 LaCAM3")
+        eecbs_bin = ""
+    else:
+        print(f"✓ EECBS/CBS 二进制: {eecbs_bin}")
 
     # 加载地图文件
     map_files = sorted(glob.glob(args.map_pattern))
@@ -378,19 +648,76 @@ def main():
         print(f"❌ 未找到地图文件: {args.map_pattern}")
         return 1
 
+    # 预计算地图尺寸（供求解器路由使用）
+    map_dims: Dict[str, Tuple[int, int]] = {
+        os.path.splitext(os.path.basename(mf))[0]: get_map_dimensions(mf)
+        for mf in map_files
+    }
+
     print(f"✓ 找到 {len(map_files)} 个地图文件")
 
+    # 加载 .scen 文件（需要在构建配置对之前加载，以便确定 LaCAM 地图的 agent 数量）
+    all_map_names = {os.path.splitext(os.path.basename(mf))[0] for mf in map_files}
+    scen_data, scen_counts, scen_file_paths = load_scen_files(args.scen_dir, all_map_names)
+    if not scen_data:
+        print(f"❌ 在 {args.scen_dir} 中未找到匹配的 .scen 文件")
+        return 1
+
+    # 按求解器类型分类地图，并确定每个地图的 agent 数量
+    # CBS:    两维 <= 32  → agent 数量: 4, 8, 16
+    # EECBS:  两维 <= 64（至少一维 > 32）→ agent 数量: 4, 8, 16, 32, 64, 128
+    # LaCAM3: 至少一维 > 64 → agent 数量来自 .scen 文件
+    per_map_agents: Dict[str, List[int]] = {}
+    solver_class_counts = {"cbs": 0, "eecbs": 0, "lacam": 0}
+    for map_name, (rows, cols) in map_dims.items():
+        if map_name not in scen_data:
+            continue
+        cls = classify_solver_class(rows, cols)
+        solver_class_counts[cls] += 1
+        if cls == "cbs":
+            per_map_agents[map_name] = _CBS_AGENT_COUNTS
+        elif cls == "eecbs":
+            per_map_agents[map_name] = _EECBS_AGENT_COUNTS
+        else:  # lacam — use however many agents are in the first scen file
+            n_agents = len(scen_data[map_name][0])
+            per_map_agents[map_name] = [n_agents]
+
+    print(
+        f"✓ 地图分类: CBS={solver_class_counts['cbs']}, "
+        f"EECBS={solver_class_counts['eecbs']}, "
+        f"LaCAM3={solver_class_counts['lacam']}"
+    )
+
     # 构建配置对
-    pairs = build_pair_configs(map_files, args.agent_counts)
+    pairs = build_pair_configs(map_files, per_map_agents)
     if not pairs:
         print("❌ 没有有效的 (地图, agent数量) 配置对")
+        return 1
+
+    # 过滤掉没有 scen 文件的配置对
+    pairs = [p for p in pairs if p.map_name in scen_data]
+    if not pairs:
+        print("❌ 过滤后没有有效的配置对（检查地图名称是否与 .scen 文件匹配）")
         return 1
 
     weights = np.array([pair.weight for pair in pairs], dtype=np.float64)
     pair_probs = weights / weights.sum()
 
+    maps_with_scen = sorted(scen_data.keys())
+    total_scen_files = sum(scen_counts.values())
+    print(f"✓ 加载了 {total_scen_files} 个 .scen 文件，覆盖 {len(maps_with_scen)} 个地图")
     print(f"✓ 构建了 {len(pairs)} 个配置对")
-    print(f"✓ Agent 数量分布: {args.agent_counts}")
+
+    if eecbs_bin:
+        pair_solver_counts = {"cbs": 0, "eecbs": 0, "lacam": 0}
+        for p in pairs:
+            r, c = map_dims.get(p.map_name, (0, 0))
+            pair_solver_counts[select_solver(r, c, p.agent_num)] += 1
+        print(
+            f"✓ 求解器路由: CBS={pair_solver_counts['cbs']} 对, "
+            f"EECBS={pair_solver_counts['eecbs']} 对, "
+            f"LaCAM3={pair_solver_counts['lacam']} 对"
+        )
 
     # 创建队列
     result_queue = mp.Queue(maxsize=args.workers * 10)
@@ -415,6 +742,12 @@ def main():
                 scenarios_per_worker,
                 result_queue,
                 progress_queue,
+                scen_data,
+                scen_counts,
+                scen_file_paths,
+                map_dims,
+                eecbs_bin,
+                args.eecbs_time_limit,
             ),
             daemon=True,
         )

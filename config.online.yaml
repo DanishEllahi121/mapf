@@ -8,7 +8,7 @@ log_dir: runs  # TensorBoard 和日志输出目录。TensorBoard and log output 
 
 # 数据。Dataset.
 dataset_mode: online  # 数据模式，应保持为 online。Dataset mode; should stay as online.
-train_map_path: data/map_files/maze-32-32-*  # 在线训练扫描地图的根目录。Root directory of maps used for online training.
+train_map_path: data/map_files  # 在线训练扫描地图的根目录。Root directory of maps used for online training.
 dataset_path: data/input_data  # 离线训练数据根目录，这里主要保留给验证和样例路径回退使用。Offline dataset root, mainly kept for validation and sample-path fallback.
 val_dataset_path: data/online_eval_input_data  # 固定离线验证集根目录。Root directory of the fixed offline validation set.
 online_total_steps: 100000  # 在线训练总优化步数。Total optimizer steps for online training.
@@ -19,9 +19,7 @@ online_time_limit_sec: 5  # 单次在线生成场景的 LACAM 时间上限，单
 online_retry_limit: 2  # 单个 worker 在线生成失败后的最大重试次数。Maximum retries for one worker when online generation fails.
 online_buffer_size: 10240  # 在线全局step缓冲区容量(每个尺寸分组)。Global online step-buffer capacity per size group.
 online_buffer_timeout_sec: 0.1  # 在线step缓冲消费者等待超时(秒)。Consumer queue wait timeout in seconds.
-sample_data_path:  # 训练中 inference test 使用的固定离线 .mbin 样本列表。Fixed offline .mbin samples used by inference test during training.
-  - data/online_eval_input_data/maze-32-32-10-1-75/maze-32-32-10-1-75-0-128.mbin
-  - data/online_eval_input_data/maze-64-64-10-1-75/maze-64-64-10-1-75-0-256.mbin
+sample_data_path: []  # Will auto-fall-back to val set files if empty
 inference_num_cases: 1  # 每次 inference test 运行的固定样本数量。Number of fixed sample cases evaluated in each inference test.
 inference_action_choice: max  # inference rollout 的动作选择策略，max 更稳定，sample 更随机。Action selection strategy for inference rollout; max is more stable while sample is more stochastic.
 inference_collision_shield: naive  # inference rollout 的冲突处理，naive 为原实现，cs_pibt 为论文里的 Collision Shield PIBT。Collision handling for inference rollout.
