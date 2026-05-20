@@ -115,44 +115,32 @@ class MAPFDataset(Dataset):
         raise IndexError(f"Invalid index: {global_idx}")
 
     def parse_map_name_from_mbin(self, file_name):
-        """从.mbin文件名解析地图名称"""
+        """从.mbin文件路径解析对应的 .map 文件路径。
+
+        目录命名约定：data/input_data/{map_name}-{agent_count}/
+        通过逐步剥离末尾的 dash-segment 来匹配 data/map_files/ 下的目录。
+        """
         cached = self._map_name_cache.get(file_name)
         if cached is not None:
             return cached
 
-        # 文件名格式：maze-32-32-30-4-85-0-128.mbin
-        basename = os.path.basename(file_name).replace('.mbin', '')
-        parts = basename.split('-')
-
-        if len(parts) >= 8:
-            # 地图模式：maze-32-32-30-4-85 (前6个部分)
-            # 地图ID：0 (第7个部分)
-            map_pattern = '-'.join(parts[:6])  # maze-32-32-30-4-85
-            map_id = parts[6]  # 0
-            map_name = f"data/map_files/{map_pattern}/{map_pattern}-{map_id}.map"
-
-            # 验证地图文件是否存在
-            if not os.path.exists(map_name):
-                # 如果直接路径不存在, 尝试查找该目录下的任意地图文件
-                map_files = glob.glob(f"data/map_files/{map_pattern}/*.map")
-                if map_files:
-                    map_name = map_files[0]  # 使用第一个可用的地图文件
-                else:
-                    raise FileNotFoundError(f"地图文件不存在: {map_name}")
-        else:
-            # 回退方案：从目录结构推断
-            dir_parts = file_name.split('/')
-            for part in dir_parts:
-                if part.startswith('maze-') and part.count('-') >= 4:
-                    # 使用第一个可用的地图文件
-                    map_files = glob.glob(f"data/map_files/{part}/*.map")
-                    if map_files:
-                        map_name = map_files[0]
-                    else:
-                        raise FileNotFoundError(f"无法找到地图文件: {part}")
+        dir_parts = file_name.split('/')
+        map_name = None
+        for part in dir_parts:
+            if '-' not in part:
+                continue
+            candidate = part
+            while '-' in candidate:
+                matched = glob.glob(f"data/map_files/{candidate}/*.map")
+                if matched:
+                    map_name = matched[0]
                     break
-            else:
-                raise FileNotFoundError(f"无法解析地图名称: {file_name}")
+                candidate = candidate.rsplit('-', 1)[0]
+            if map_name is not None:
+                break
+
+        if map_name is None:
+            raise FileNotFoundError(f"无法解析地图名称: {file_name}")
 
         self._map_name_cache[file_name] = map_name
         return map_name
